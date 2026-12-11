@@ -36,9 +36,7 @@ final class FilesBackupCommand extends BaseCommand
             }
         }
         $restic = $this->restic($config);
-        $restic->requireRepository($repo);
-        $restic = $this->restic($config);
-        $restic->requireRepository($repo);
+        $this->openRepository($restic, $repo, $reporter);
         $host = $config->resticHost();
         $inventories = new InventoryStore($config->localDir);
         // One listing serves the class decision and the vanished-snapshot check.

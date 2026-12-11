@@ -49,7 +49,7 @@ expressed in the file (for example `database: {structure_tables: []}`).
 | `environment_types` | `PLATFORM_ENVIRONMENT_TYPE` values on which `db:backup`, `files:backup`, `prune` and `check` run; elsewhere they print `skipped` and exit 0 |
 | `repositories.database`, `repositories.files` | restic repository paths inside the bucket |
 | `restic.host`, `restic.bin`, `restic.cache_dir` | snapshot host name (defaults to `{project}-{environment}`), binary, cache directory |
-| `restic.retry_lock`, `restic.backup_timeout` | how long `prune` and `check` wait for a repository another job still holds (`30m`; needs restic 0.16+, `''` disables); seconds one `restic backup` may take (`7200`; raise it for the first run on a large files tree) |
+| `restic.retry_lock`, `restic.backup_timeout` | how long `prune` and `check` wait for a repository another job still holds (`30m`; needs restic 0.16+, `''` disables; the process timeouts grow by the same amount); seconds one `restic backup` may take (`7200`; raise it for the first run on a large files tree) |
 | `database.dump_command` | dump template; `{file}` has no `.gz`, the command must write `{file}.gz` (Drush does with `--gzip`) |
 | `database.structure_tables`, `database.min_bytes` | tables dumped as schema only; smallest acceptable dump |
 | `drush.bin`, `drush.root`, `local_dir` | Drush binary and root; writable directory for the dump, locks and cache |
@@ -158,6 +158,43 @@ deleted; `prune --dry-run` does not touch it. The file lives on the production
 mount with the rest of `local_dir`, so a fresh mount or a new environment
 starts without a baseline, and a baseline recorded for another restic host
 (after renaming `environment` or `restic.host`) is ignored.
+
+### Stale locks
+
+restic locks the repository for every command and removes the lock when it is
+done. A job killed without warning (a cron cancelled at deploy, an out of
+memory kill) leaves its lock behind, and an object storage can bring a deleted
+lock back days later. restic never cleans up on its own: a leftover shared lock
+blocks every `prune` and `check` (they wait `retry_lock`, then fail), a
+leftover exclusive lock blocks the backups too. Left alone this costs weeks of
+missing backups, found only through the absence alerts.
+
+So `db:backup`, `files:backup`, `prune` and `check` first run `restic unlock`,
+which removes only the locks restic itself considers stale: older than 30
+minutes, or from a process on the same host that no longer runs. A lock a
+running job holds is kept. Each removal is logged as a warning:
+
+- `Removed N stale lock(s) from <repository>: left by a job that died, or brought back by the storage`
+
+The read-only commands (`status`, `db:list`, the report page) and the
+repository probe read with `--no-lock`, so they neither create lock objects
+nor fail on one. Warnings restic prints while exiting 0, such as `error while
+unlocking` or `unable to refresh lock`, are logged as `restic <command>: ...`
+and point at the storage rather than at the job.
+
+One warning is normal after a deploy that cancelled a job. Warnings on most
+runs, or a lock whose creation time (`restic cat lock <id>`) is days old and
+was removed before, mean the storage returns deleted objects: check the
+bucket's lifecycle rules and versioning, then run `restic check` on every
+repository, because the same mechanism can bring back old index and snapshot
+objects. By hand:
+
+```bash
+restic -r <repository> list locks            # ids, takes no lock
+restic -r <repository> cat lock <id> --no-lock
+restic -r <repository> unlock                # stale locks only, what the jobs do
+restic -r <repository> unlock --remove-all   # only when no job can be running
+```
 
 ## Restore
 

@@ -52,4 +52,20 @@ final class FilesBackupCommandTest extends IntegrationTestCase
         self::assertStringContainsString('does/not/exist', $tester->getDisplay());
         self::assertSame([], $this->restic()->snapshots($this->repositoryUrl('public-files')));
     }
+
+    public function testStaleExclusiveLockDoesNotBlockTheBackup(): void
+    {
+        mkdir($this->projectRoot . '/web/sites/default/files', 0700, true);
+        file_put_contents($this->projectRoot . '/web/sites/default/files/keep.jpg', 'jpg');
+        $repo = $this->repositoryUrl('public-files');
+        $this->restic()->init($repo);
+        $this->leaveStaleExclusiveLock($repo);
+
+        $app = new Application($this->projectRoot, $this->environment(['OFFSITE_BACKUP_FILES_PATHS' => 'web/sites/default/files']));
+        $tester = new CommandTester($app->find('files:backup'));
+        self::assertSame(0, $tester->execute([]), $tester->getDisplay());
+        self::assertStringContainsString("WARNING Removed 1 stale lock(s) from $repo", $tester->getDisplay());
+        self::assertMatchesRegularExpression('/Files backup completed successfully \(snapshot [0-9a-f]{8}\)/', $tester->getDisplay());
+        self::assertSame([], $this->restic()->locks($repo));
+    }
 }

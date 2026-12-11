@@ -27,6 +27,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 abstract class BaseCommand extends Command
 {
     private ?ProcessRunner $runner = null;
+    private ?Reporter $reporter = null;
 
     protected function configure(): void
     {
@@ -72,6 +73,7 @@ abstract class BaseCommand extends Command
 
         $report = new RunReport((string) $this->getName(), $config->project, $config->environment, $this->now());
         $reporter = new Reporter($report, $output, $this->isGated() ? $this->sinks($config, $output) : []);
+        $this->reporter = $reporter;
         $lock = null;
 
         if ($this->isGated()) {
@@ -164,7 +166,22 @@ abstract class BaseCommand extends Command
 
     protected function restic(Config $config): Restic
     {
-        return Restic::fromConfig($config, $this->runner());
+        return Restic::fromConfig($config, $this->runner(), $this->reporter);
+    }
+
+    /**
+     * What every job does before touching a repository: make sure it exists, then clear
+     * the locks restic considers stale. Those are left by a job that died without cleaning
+     * up, or come back when the object storage resurrects a deleted lock; either way every
+     * later backup, prune and check fails until they are gone.
+     */
+    protected function openRepository(Restic $restic, string $repositoryUrl, Reporter $reporter): void
+    {
+        $restic->requireRepository($repositoryUrl);
+        $removed = $restic->unlockStale($repositoryUrl);
+        if ($removed > 0) {
+            $reporter->warning('Removed {n} stale lock(s) from {repo}: left by a job that died, or brought back by the storage', ['n' => $removed, 'repo' => $repositoryUrl]);
+        }
     }
 
     protected function now(): \DateTimeImmutable
