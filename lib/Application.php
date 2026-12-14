@@ -9,7 +9,7 @@ use Symfony\Component\Console\Application as ConsoleApplication;
 
 final class Application extends ConsoleApplication
 {
-    public const VERSION = '1.5.0';
+    public const VERSION = '1.5.1';
 
     public function __construct(private readonly string $projectRoot, private readonly Environment $env)
     {

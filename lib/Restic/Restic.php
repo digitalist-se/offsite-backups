@@ -7,6 +7,7 @@ namespace Digitalist\OffsiteBackup\Restic;
 use Digitalist\OffsiteBackup\Config\Config;
 use Digitalist\OffsiteBackup\Process\ProcessResult;
 use Digitalist\OffsiteBackup\Process\ProcessRunner;
+use Psr\Log\LoggerInterface;
 
 /** Every restic invocation goes through here: argument arrays and an explicit environment. */
 final class Restic
@@ -24,11 +25,12 @@ final class Restic
         private readonly string $cacheDir,
         private readonly string $retryLock = '',
         private readonly int $backupTimeout = self::DEFAULT_BACKUP_TIMEOUT,
+        private readonly ?LoggerInterface $logger = null,
     ) {}
 
-    public static function fromConfig(Config $config, ProcessRunner $runner): self
+    public static function fromConfig(Config $config, ProcessRunner $runner, ?LoggerInterface $logger = null): self
     {
-        return new self($runner, $config->resticBin, $config->resticPassword, $config->awsAccessKeyId, $config->awsSecretAccessKey, $config->resticCacheDir, $config->resticRetryLock, $config->resticBackupTimeout);
+        return new self($runner, $config->resticBin, $config->resticPassword, $config->awsAccessKeyId, $config->awsSecretAccessKey, $config->resticCacheDir, $config->resticRetryLock, $config->resticBackupTimeout, $logger);
     }
 
     /** @return array<string,string> */
@@ -50,7 +52,11 @@ final class Restic
     /** @param list<string> $args */
     public function tryRun(string $repositoryUrl, array $args, ?callable $onStdout = null, ?int $timeout = 7200, ?callable $abortOnStderr = null): ProcessResult
     {
-        return $this->runner->run(array_merge([$this->bin], $args), $this->environment($repositoryUrl), null, $timeout, $onStdout, null, $abortOnStderr);
+        $result = $this->runner->run(array_merge([$this->bin], $args), $this->environment($repositoryUrl), null, $timeout, $onStdout, null, $abortOnStderr);
+        if ($result->ok()) {
+            $this->reportWarnings($args[0] ?? '', $result->stderr);
+        }
+        return $result;
     }
 
     /** @param list<string> $args */
@@ -78,10 +84,11 @@ final class Restic
      * False when the repository, or the bucket holding it, does not exist.
      * restic retries a missing bucket with backoff for up to 15 minutes, so the
      * probe is aborted as soon as restic reports it, and capped at $timeout seconds.
+     * Reads without a lock: a stale exclusive lock must not turn into "cannot access".
      */
     public function repositoryExists(string $repositoryUrl, int $timeout = 60): bool
     {
-        $result = $this->tryRun($repositoryUrl, ['cat', 'config'], null, $timeout, static fn (string $stderr): bool => preg_match(self::MISSING_PATTERN, $stderr) === 1);
+        $result = $this->tryRun($repositoryUrl, ['cat', 'config', '--no-lock'], null, $timeout, static fn (string $stderr): bool => preg_match(self::MISSING_PATTERN, $stderr) === 1);
         if ($result->ok()) {
             return true;
         }
@@ -113,7 +120,7 @@ final class Restic
      */
     public function snapshots(string $repositoryUrl, array $filter = [], int $timeout = 600): array
     {
-        $args = ['snapshots', '--json'];
+        $args = ['snapshots', '--json', '--no-lock'];
         if (isset($filter['tag'])) {
             $args[] = '--tag';
             $args[] = $filter['tag'];
@@ -167,6 +174,7 @@ final class Restic
         if (!$result->ok()) {
             throw new ResticException(sprintf('restic backup --stdin failed (exit %d): %s', $result->exitCode, $result->tail(10)));
         }
+        $this->reportWarnings('backup', $result->stderr);
         return BackupSummary::fromJsonLines($result->stdout);
     }
 
@@ -181,7 +189,7 @@ final class Restic
         if ($dryRun) {
             $args[] = '--dry-run';
         }
-        $result = $this->run($repositoryUrl, array_merge($args, $this->lockArgs()), null, 600);
+        $result = $this->run($repositoryUrl, array_merge($args, $this->lockArgs()), null, self::timeoutWithLockWait(600, $this->retryLock));
         $data = json_decode(trim($result->stdout) === '' ? '[]' : $result->stdout, true);
         if (!is_array($data)) {
             throw new ResticException('restic forget returned unexpected output: ' . $result->tail(5));
@@ -195,12 +203,12 @@ final class Restic
 
     public function prune(string $repositoryUrl): void
     {
-        $this->run($repositoryUrl, array_merge(['prune'], $this->lockArgs()));
+        $this->run($repositoryUrl, array_merge(['prune'], $this->lockArgs()), null, self::timeoutWithLockWait(7200, $this->retryLock));
     }
 
     public function check(string $repositoryUrl, string $readDataSubset): void
     {
-        $this->run($repositoryUrl, array_merge(['check', '--read-data-subset', $readDataSubset], $this->lockArgs()));
+        $this->run($repositoryUrl, array_merge(['check', '--read-data-subset', $readDataSubset], $this->lockArgs()), null, self::timeoutWithLockWait(7200, $this->retryLock));
     }
 
     /**
@@ -213,10 +221,67 @@ final class Restic
         return $this->retryLock === '' ? [] : ['--retry-lock', $this->retryLock];
     }
 
+    /** A process timeout that leaves room for the whole --retry-lock wait before the command's own work. */
+    public static function timeoutWithLockWait(int $seconds, string $retryLock): int
+    {
+        // restic durations are Go durations: "30m", "1h30m", "90s".
+        preg_match_all('/(\d+)([hms])/', strtolower($retryLock), $m, PREG_SET_ORDER);
+        foreach ($m as [, $n, $unit]) {
+            $seconds += (int) $n * match ($unit) { 'h' => 3600, 'm' => 60, default => 1 };
+        }
+        return $seconds;
+    }
+
+    /**
+     * Removes the locks restic itself considers stale (older than 30 minutes, or from a
+     * process on this host that no longer runs) and returns how many went. Locks a live job
+     * holds are kept. restic never does this on its own: a job killed without warning, or
+     * a lock object the storage brings back, blocks every later run until someone unlocks.
+     */
+    public function unlockStale(string $repositoryUrl): int
+    {
+        $result = $this->run($repositoryUrl, ['unlock'], null, 120);
+        return preg_match('/successfully removed (\d+) locks?/', $result->stdout, $m) === 1 ? (int) $m[1] : 0;
+    }
+
+    /** @return list<string> ids of the lock objects in the repository, stale or not */
+    public function locks(string $repositoryUrl): array
+    {
+        $result = $this->run($repositoryUrl, ['list', 'locks', '--no-lock'], null, 120);
+        return array_values(array_filter(array_map('trim', explode("\n", $result->stdout)), static fn (string $l): bool => $l !== ''));
+    }
+
+    /**
+     * The stderr lines of a successful restic run worth a warning: restic exits 0 when it
+     * cannot remove or refresh its own lock, and only these lines tell.
+     * @return list<string>
+     */
+    public static function warningsIn(string $stderr): array
+    {
+        $out = [];
+        foreach (explode("\n", $stderr) as $line) {
+            $line = trim($line);
+            if ($line !== '' && preg_match('/^Warning: |error while unlocking|unable to refresh lock|failed to refresh lock/', $line) === 1) {
+                $out[] = $line;
+            }
+        }
+        return $out;
+    }
+
+    private function reportWarnings(string $command, string $stderr): void
+    {
+        if ($this->logger === null) {
+            return;
+        }
+        foreach (self::warningsIn($stderr) as $warning) {
+            $this->logger->warning('restic {command}: {warning}', ['command' => $command, 'warning' => $warning]);
+        }
+    }
+
     /** Storage actually used by the repository: compressed and deduplicated. */
     public function stats(string $repositoryUrl, int $timeout = 600): RepositoryStats
     {
-        $result = $this->run($repositoryUrl, ['stats', '--mode', 'raw-data', '--json'], null, $timeout);
+        $result = $this->run($repositoryUrl, ['stats', '--mode', 'raw-data', '--json', '--no-lock'], null, $timeout);
         return RepositoryStats::fromJson(trim($result->stdout));
     }
 

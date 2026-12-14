@@ -79,4 +79,27 @@ final class PruneAndCheckCommandsTest extends IntegrationTestCase
         self::assertStringContainsString('Retention failed for db', $prune->getDisplay());
         self::assertStringContainsString('Pruned ' . $this->repositoryUrl('public-files'), $prune->getDisplay());
     }
+
+    public function testStaleExclusiveLockIsRemovedBeforeRetentionAndCheck(): void
+    {
+        $this->seed();
+        $db = $this->repositoryUrl('database');
+        $files = $this->repositoryUrl('public-files');
+        $this->leaveStaleExclusiveLock($db);
+        // A short retry window: should the lock survive, the run fails in seconds instead of waiting 30 minutes.
+        $app = new Application($this->projectRoot, $this->environment(['OFFSITE_BACKUP_RESTIC_RETRY_LOCK' => '5s']));
+
+        $prune = new CommandTester($app->find('prune'));
+        self::assertSame(0, $prune->execute([]), $prune->getDisplay());
+        self::assertStringContainsString("WARNING Removed 1 stale lock(s) from $db", $prune->getDisplay());
+        self::assertStringContainsString('Retention finished successfully: db forgotten=3, files forgotten=0', $prune->getDisplay());
+        self::assertSame([], $this->restic()->locks($db));
+
+        $this->leaveStaleExclusiveLock($files);
+        $check = new CommandTester($app->find('check'));
+        self::assertSame(0, $check->execute([]), $check->getDisplay());
+        self::assertStringContainsString("Removed 1 stale lock(s) from $files", $check->getDisplay());
+        self::assertStringNotContainsString("stale lock(s) from $db", $check->getDisplay());
+        self::assertStringContainsString('Repository check completed successfully: db, files', $check->getDisplay());
+    }
 }

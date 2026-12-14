@@ -10,6 +10,7 @@ use Digitalist\OffsiteBackup\Environment;
 use Digitalist\OffsiteBackup\Process\ProcessRunner;
 use Digitalist\OffsiteBackup\Restic\Restic;
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\Process\Process;
 
 /**
  * Runs against the real S3 service from .ddev/docker-compose.s3.yaml (or any
@@ -98,5 +99,34 @@ abstract class IntegrationTestCase extends TestCase
             'OFFSITE_BACKUP_LOG_DRUPAL' => '0',
             'PLATFORM_ENVIRONMENT_TYPE' => 'production',
         ]);
+    }
+    /**
+     * Leaves the lock of a killed restic process behind, as a job that died does:
+     * `key passwd` takes restic's exclusive lock and then waits on stdin for the new
+     * password, which never comes. SIGKILL skips restic's own cleanup. Returns the lock id.
+     */
+    protected function leaveStaleExclusiveLock(string $repositoryUrl): string
+    {
+        $fifo = $this->projectRoot . '/stdin-' . bin2hex(random_bytes(4));
+        self::assertTrue(posix_mkfifo($fifo, 0600), "cannot create $fifo");
+        // r+ keeps the open from blocking for a writer; restic sees a stdin that never ends.
+        $stdin = fopen($fifo, 'r+');
+        self::assertIsResource($stdin);
+        $restic = $this->restic();
+        $process = new Process([$this->resticBin(), 'key', 'passwd'], null, $restic->environment($repositoryUrl), $stdin, 60);
+        $process->start();
+        $deadline = microtime(true) + 30;
+        while ($restic->locks($repositoryUrl) === [] && $process->isRunning() && microtime(true) < $deadline) {
+            usleep(200_000);
+        }
+        if ($process->isRunning()) {
+            $process->signal(SIGKILL);
+        }
+        $process->wait();
+        fclose($stdin);
+        unlink($fifo);
+        $locks = $restic->locks($repositoryUrl);
+        self::assertCount(1, $locks, 'the killed restic process left its lock behind: ' . $process->getErrorOutput());
+        return $locks[0];
     }
 }

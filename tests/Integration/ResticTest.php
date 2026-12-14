@@ -100,4 +100,21 @@ final class ResticTest extends IntegrationTestCase
         $this->expectException(ResticException::class);
         $wrong->repositoryExists($repo);
     }
+
+    public function testStaleExclusiveLockDoesNotBlockReadsAndIsRemoved(): void
+    {
+        $restic = $this->restic();
+        $repo = $this->repositoryUrl('database');
+        $restic->init($repo);
+        $restic->backupFromShell($repo, 'printf "%s" "$C"', ['C' => 'dump'], 'x.sql', 'daily', 'proj-main');
+        $lock = $this->leaveStaleExclusiveLock($repo);
+
+        self::assertTrue($restic->repositoryExists($repo), 'the probe reads without taking a lock');
+        self::assertCount(1, $restic->snapshots($repo), 'listings read without taking a lock');
+        self::assertSame([$lock], $restic->locks($repo));
+        self::assertSame(1, $restic->unlockStale($repo));
+        self::assertSame([], $restic->locks($repo));
+        self::assertSame(0, $restic->unlockStale($repo), 'nothing left to remove');
+        $restic->check($repo, '100%');
+    }
 }
